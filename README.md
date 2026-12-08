@@ -12,9 +12,9 @@ Live Traffic (TCP 443, 8443, 80, 8080, 8000 | UDP 443 | Port 53 DNS)
    ▼
 Network Sensing Layer
    ├── capture.py             (IPv4/IPv6 Scapy packet gatekeeper, loopback filter)
-   ├── ja4.py                 (TLS ClientHello JA4, ServerHello JA4S, QUIC, HTTP, GREASE)
+   ├── ja4.py                 (TLS ClientHello JA4 w/ sig_algs, ServerHello JA4S, QUIC, HTTP, GREASE)
    ├── main.py                (5-tuple session tracker & request/response capture)
-   ├── flow_dns_collector.py  (DNS resolution parser & bidirectional flow byte accounting)
+   ├── flow_dns_collector.py  (DNS resolution parser & TCP SYN/IPFIX flow orientation)
    ├── network_utils.py       (Cross-platform active network adapter auto-detection)
    └── shipper.py             (Async 1,000-event Queue & persistent HTTP worker)
    │
@@ -26,9 +26,9 @@ Backend Ingestion, Validation & Storage
    │
    ▼
 Analysis Engines & Analyst UI
-   ├── engine/detector.py     (Orchestrates DNS -> TLS correlation -> persistence -> alerts)
-   ├── engine/correlation.py  (Dual-stack DNS & 5-tuple flow matching)
-   ├── engine/behaviour.py    (Blacklist/Whitelist priority, scans, beacons, exfil, DGA)
+   ├── engine/detector.py     (Orchestrates DNS -> TLS/Flow correlation -> persistence -> alerts)
+   ├── engine/correlation.py  (Dual-stack DNS, SNI/JA4 propagation & 5-tuple flow matching)
+   ├── engine/behaviour.py    (Splunk ES/RBA/RITA behavioural rules, subdomain whitelist, risk ledger)
    ├── engine/mitre_mapper.py (Enriches alerts with MITRE ATT&CK techniques & tactics)
    └── frontend/standalone_dashboard.html (Light-default UI, Investigation, History, Settings)
 ```
@@ -144,7 +144,7 @@ Add a single entry or paste multiple entries (newline or comma separated) into e
 - **`domain` / `hostname`**: Plain domain or local hostname without URL schemes (`http://`) or paths (`/`).
 - **`port`**: Integer TCP/UDP port between `1` and `65535`.
 
-**Evaluation Priority:** Explicit **Blacklist** rules (`ip`, `ja4`, `domain`, `port`) are always checked first and alert even if an asset is also whitelisted (`BLACKLIST_MATCH_PORT` flags blacklisted ports regardless of domain/IP). **Whitelist** suppresses behavioural anomalies (such as high-frequency polling alerts) for trusted internal tools or CDNs.
+**Evaluation Priority:** Explicit **Blacklist** rules (`ip`, `ja4`, `domain`, `port`) are always checked first and alert even if an asset is also whitelisted (`BLACKLIST_MATCH_PORT` flags blacklisted ports regardless of domain/IP). **Whitelist** suppresses behavioural anomalies across TLS, DNS, and flow evaluation (with parent-domain suffix matching, e.g. `apple.com` covers `music.apple.com`).
 
 ### 2. Import JA4 Fingerprints (`.md` or `.txt` Only)
 
@@ -154,29 +154,34 @@ Upload a Markdown (`.md`) or plain text (`.txt`) document and assign it to eithe
 
 ### 3. Correlation & Detection Rule Thresholds
 
-All thresholds can be tuned live in **Settings** within permitted SIEM safety bounds:
+All thresholds can be tuned live in **Settings** within permitted SIEM safety bounds (aligned with Splunk ES / RBA / RITA baselines):
 
 | Rule Key | Label | Permitted Range | Default |
 | :--- | :--- | :--- | :--- |
 | `dns_ttl_seconds` | DNS Correlation TTL (s) | `30` – `3600` | `300` |
 | `session_ttl_seconds` | Session Cache TTL (s) | `60` – `7200` | `600` |
 | `scan_window_seconds` | Scan Window (s) | `10` – `600` | `60` |
-| `scan_raw_ip_threshold` | Internal / Port Scan Threshold | `3` – `50` | `6` |
-| `scan_cdn_sni_threshold` | Public Web CDN Scan Threshold | `10` – `250` | `25` (`>= scan_raw_ip_threshold`) |
-| `beacon_min_connections` | Beacon Min Connections | `3` – `50` | `5` |
-| `beacon_min_interval_seconds` | Beacon Min Interval (s) | `1.0` – `120.0` | `2.0` |
-| `beacon_jitter_threshold_seconds` | Beacon Max Jitter (s) | `0.1` – `10.0` | `2.0` |
+| `scan_raw_ip_threshold` | Internal / Raw-IP Scan Threshold | `3` – `50` | `6` |
+| `scan_cdn_sni_threshold` | Public Web CDN Scan Threshold | `10` – `500` | `100` (`>= scan_raw_ip_threshold`) |
+| `beacon_min_connections` | Beacon Min Connections | `3` – `50` | `8` |
+| `beacon_min_interval_seconds` | Beacon Min Interval (s) | `1.0` – `120.0` | `5.0` |
+| `beacon_jitter_threshold_seconds` | Beacon Max Jitter (s) | `0.1` – `10.0` | `1.5` |
 | `exfiltration_mb_threshold` | Outbound Exfil Threshold (MB) | `1` – `1024` | `8` |
-| `nxdomain_burst_threshold` | DNS NXDOMAIN Burst Threshold | `3` – `100` | `6` |
+| `exfiltration_min_kbps` | Exfil Min Outbound Rate (KB/s) | `10` – `10000` | `250` |
+| `nxdomain_burst_threshold` | DNS NXDOMAIN Burst Threshold | `3` – `100` | `10` |
 | `alert_cooldown_seconds` | Alert Cooldown Window (s) | `10` – `3600` | `120` |
 
-> **False-positive protection:** Normal public HTTPS/QUIC browsing to CDN IPs uses `scan_cdn_sni_threshold` (`25`), whereas internal RFC 1918 host sweeps and multi-port probes trigger at `scan_raw_ip_threshold` (`6`). IPv6 SLAAC `/64` prefix + server-port directionality ensures video/file downloads remain `bytes_received` rather than false outbound exfiltration.
+> **False-positive protection:**
+> - **Scan detection (`T1046`):** Separates private/internal host sweeps (`6`), multi-port probes (`6`), and raw SNI-less TCP probes (`18`) from normal SNI/QUIC public CDN browsing (`scan_cdn_sni_threshold = 100`).
+> - **Beaconing (`T1071.001`):** Scores periodicity with Coefficient of Variation (`CV`), ignores known DoH resolvers, and requires sustained regularity before flagging standard `h2`/`h3` browser TLS sessions.
+> - **Exfiltration (`T1041`):** Enforces TCP `SYN`/IPv6-aware flow directionality, outbound dominance (`bytes_sent > bytes_received`), sustained outbound throughput (`exfiltration_min_kbps = 250` KB/s or `>= 64 MB` cap), and whitelist checks.
+> - **Protocol hygiene:** Treats IANA `8443` as standard HTTPS-alt TLS, excludes OCSP and private-LAN HTTP control requests (`T1040`), and skips `.local`/`.arpa` mDNS lookups (`T1568.002`).
 
 ---
 
 ## 6. Running the Test Suite & API Checks
 
-Run all 25 unit and integration tests (automatically isolated in memory so `data/siem_local.db` is untouched):
+Run all 29 unit and integration tests (automatically isolated in memory so `data/siem_local.db` is untouched):
 
 ```bash
 # Linux / macOS
