@@ -173,6 +173,7 @@ class CorrelationEngine:
         correlated: Dict[str, Any] = {
             "matched_connection_id": conn_id,
             "associated_ja4": flow.get("ja4"),
+            "associated_sni": flow.get("sni"),
             "is_correlated": False
         }
 
@@ -192,6 +193,20 @@ class CorrelationEngine:
                 if session.get("ja4") and not correlated["associated_ja4"]:
                     correlated["associated_ja4"] = session["ja4"]
                     flow["ja4"] = session["ja4"]
+                tls_ev = session.get("tls_event") or {}
+                sni_val = tls_ev.get("sni") or (session.get("dns_match") or {}).get("domain")
+                if sni_val and not correlated["associated_sni"]:
+                    correlated["associated_sni"] = sni_val
+                    flow["sni"] = sni_val
+
+        # DNS fallback when flow arrived without an active in-memory TLS session
+        if not correlated["associated_sni"] and src_ip and dst_ip:
+            dns_match = self.find_dns_for_connection(src_ip, dst_ip, datetime.now(timezone.utc))
+            if dns_match:
+                sni_val = dns_match.get("domain") or dns_match.get("query_name")
+                if sni_val:
+                    correlated["associated_sni"] = sni_val
+                    flow["sni"] = sni_val
 
         return correlated
 

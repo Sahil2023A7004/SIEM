@@ -54,7 +54,7 @@ class DetectionPipeline:
         """
         corr_info = correlation_engine.correlate_network_flow(flow)
         flow_id = database.store_network_flow(flow)
-        alerts = behavioural_engine.evaluate_network_flow(flow)
+        alerts = behavioural_engine.evaluate_network_flow(flow, corr_info)
         return flow_id, alerts, corr_info
 
     @staticmethod

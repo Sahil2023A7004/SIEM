@@ -8,6 +8,7 @@ Captures:
 Provides records directly to the SIEM backend ingestion API.
 """
 
+import ipaddress
 import os
 import sys
 import uuid
@@ -24,6 +25,8 @@ DNS_INGEST_URL = f"{BACKEND_URL}/api/v1/dns/ingest"
 
 DEFAULT_IFACE = detect_active_interface()
 LOCAL_HOST_IPS = get_local_ip_addresses()
+_LAST_IP_REFRESH = time.monotonic()
+_IP_REFRESH_INTERVAL = 60.0
 _LOOPBACK_IPS = {"127.0.0.1", "::1"}
 MAX_ACTIVE_FLOWS = 4096
 
@@ -105,26 +108,63 @@ def handle_dns_packet(packet):
 _SERVICE_PORTS = {80, 443, 8000, 8080, 8443, 53}
 
 
-def _is_outbound_flow(src_ip: str, dst_ip: str, sport: int, dport: int) -> bool:
-    """Identify local client -> remote server flow even when Windows rotates temporary IPv6 addresses."""
-    if src_ip in LOCAL_HOST_IPS and dst_ip not in LOCAL_HOST_IPS:
+def _get_local_ips() -> set[str]:
+    """Refresh local host IPs periodically to track temporary IPv6 / DHCP rotations."""
+    global LOCAL_HOST_IPS, _LAST_IP_REFRESH
+    now_mono = time.monotonic()
+    if (now_mono - _LAST_IP_REFRESH) >= _IP_REFRESH_INTERVAL:
+        try:
+            refreshed = get_local_ip_addresses()
+            if refreshed:
+                LOCAL_HOST_IPS = refreshed
+        except Exception:
+            pass
+        _LAST_IP_REFRESH = now_mono
+    return LOCAL_HOST_IPS
+
+
+def _is_outbound_flow(src_ip: str, dst_ip: str, sport: int, dport: int, tcp_flags: int = 0) -> bool:
+    """Identify local client -> remote server flow per IPFIX/TCP initiation semantics."""
+    # Authoritative TCP 3-way handshake direction when SYN or SYN+ACK is observed
+    syn = bool(tcp_flags & 0x02)
+    ack = bool(tcp_flags & 0x10)
+    if syn and not ack:
         return True
-    if dst_ip in LOCAL_HOST_IPS and src_ip not in LOCAL_HOST_IPS:
+    if syn and ack:
         return False
-    # Check IPv6 /64 prefix match for Windows SLAAC temporary privacy addresses
-    for lip in LOCAL_HOST_IPS:
+
+    local_ips = _get_local_ips()
+    if src_ip in local_ips and dst_ip not in local_ips:
+        return True
+    if dst_ip in local_ips and src_ip not in local_ips:
+        return False
+
+    # Check IPv6 /64 prefix match for SLAAC temporary privacy addresses
+    for lip in local_ips:
         if ":" in lip:
             prefix = ":".join(lip.split(":")[:4])
             if prefix and src_ip.startswith(prefix) and not dst_ip.startswith(prefix):
                 return True
             if prefix and dst_ip.startswith(prefix) and not src_ip.startswith(prefix):
                 return False
+
+    # Private source -> public destination indicates outbound NAT client traffic
+    try:
+        src_priv = ipaddress.ip_address(src_ip).is_private
+        dst_priv = ipaddress.ip_address(dst_ip).is_private
+        if src_priv and not dst_priv:
+            return True
+        if dst_priv and not src_priv:
+            return False
+    except ValueError:
+        pass
+
     # Service port fallback: client ephemeral -> server well-known web port
     if dport in _SERVICE_PORTS and sport not in _SERVICE_PORTS:
         return True
     if sport in _SERVICE_PORTS and dport not in _SERVICE_PORTS:
         return False
-    return True
+    return sport >= 1024 and dport < 1024
 
 
 def handle_tcp_flow_packet(packet):
@@ -153,8 +193,8 @@ def handle_tcp_flow_packet(packet):
                 oldest_key = next(iter(flow_table))
                 flow_table.pop(oldest_key, None)
             conn_id = f"conn-{uuid.uuid4().hex[:12]}"
-            # Orient flow accurately even across Windows temporary IPv6 privacy addresses
-            outbound_first = _is_outbound_flow(src_ip, dst_ip, sport, dport)
+            # Orient flow accurately using TCP handshake, live local IPs, and port semantics
+            outbound_first = _is_outbound_flow(src_ip, dst_ip, sport, dport, flags)
             flow_src_ip, flow_dst_ip = (src_ip, dst_ip) if outbound_first else (dst_ip, src_ip)
             flow_sport, flow_dport = (sport, dport) if outbound_first else (dport, sport)
             flow_table[canonical_key] = {

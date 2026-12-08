@@ -26,18 +26,19 @@ ALLOWED_INDICATOR_TYPES = {"ja4", "ip", "domain", "port"}
 ALLOWED_SEVERITIES = {"critical", "high", "medium", "low", "info"}
 ALLOWED_UPLOAD_EXTENSIONS = {".md", ".txt"}
 
-# Permitted correlation & behavioural engine bounds
+# Permitted correlation & behavioural engine bounds (tuned to Splunk ES / RBA / RITA baselines)
 RULE_SCHEMA: Dict[str, Dict[str, Any]] = {
     "dns_ttl_seconds": {"type": int, "min": 30, "max": 3600, "default": 300, "label": "DNS Correlation TTL (s)"},
     "session_ttl_seconds": {"type": int, "min": 60, "max": 7200, "default": 600, "label": "Session Cache TTL (s)"},
     "scan_window_seconds": {"type": int, "min": 10, "max": 600, "default": 60, "label": "Scan Window (s)"},
-    "scan_raw_ip_threshold": {"type": int, "min": 3, "max": 50, "default": 6, "label": "Internal / Port Scan Threshold"},
-    "scan_cdn_sni_threshold": {"type": int, "min": 10, "max": 250, "default": 25, "label": "Public Web CDN Scan Threshold"},
-    "beacon_min_connections": {"type": int, "min": 3, "max": 50, "default": 5, "label": "Beacon Min Connections"},
-    "beacon_min_interval_seconds": {"type": float, "min": 1.0, "max": 120.0, "default": 2.0, "label": "Beacon Min Interval (s)"},
-    "beacon_jitter_threshold_seconds": {"type": float, "min": 0.1, "max": 10.0, "default": 2.0, "label": "Beacon Max Jitter (s)"},
+    "scan_raw_ip_threshold": {"type": int, "min": 3, "max": 50, "default": 6, "label": "Internal / Raw-IP Scan Threshold"},
+    "scan_cdn_sni_threshold": {"type": int, "min": 10, "max": 500, "default": 100, "label": "Public Web CDN Scan Threshold"},
+    "beacon_min_connections": {"type": int, "min": 3, "max": 50, "default": 8, "label": "Beacon Min Connections"},
+    "beacon_min_interval_seconds": {"type": float, "min": 1.0, "max": 120.0, "default": 5.0, "label": "Beacon Min Interval (s)"},
+    "beacon_jitter_threshold_seconds": {"type": float, "min": 0.1, "max": 10.0, "default": 1.5, "label": "Beacon Max Jitter (s)"},
     "exfiltration_mb_threshold": {"type": int, "min": 1, "max": 1024, "default": 8, "label": "Outbound Exfil Threshold (MB)"},
-    "nxdomain_burst_threshold": {"type": int, "min": 3, "max": 100, "default": 6, "label": "DNS NXDOMAIN Burst Threshold"},
+    "exfiltration_min_kbps": {"type": int, "min": 10, "max": 10000, "default": 250, "label": "Exfil Min Outbound Rate (KB/s)"},
+    "nxdomain_burst_threshold": {"type": int, "min": 3, "max": 100, "default": 10, "label": "DNS NXDOMAIN Burst Threshold"},
     "alert_cooldown_seconds": {"type": int, "min": 10, "max": 3600, "default": 120, "label": "Alert Cooldown Window (s)"},
 }
 

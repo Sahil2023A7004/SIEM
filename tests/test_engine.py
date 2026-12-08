@@ -199,3 +199,168 @@ def test_full_detection_pipeline():
     assert event_id is not None
     assert corr_info["is_correlated"] is True
     assert len(alerts) >= 1  # Should trigger threat intel IP / JA4 / domain
+
+
+def test_cdn_browsing_does_not_trigger_scan():
+    """Verify normal multi-CDN HTTPS browsing with SNI does not trigger T1046 scan alerts."""
+    behaviour = BehaviouralEngine()
+    src = "2409:40d5:421:c4d4:a042:f896:2ea6:3ea3"
+    now = datetime.now(timezone.utc)
+
+    for i in range(30):
+        ev = {
+            "event_id": f"evt-cdn-{i}",
+            "event_type": "TLS_CLIENT_HELLO",
+            "source_ip": src,
+            "dest_ip": f"2606:4700:4400::{i + 1}",
+            "dest_port": 443,
+            "sni": f"cdn-{i}.example.com",
+            "ja4": "t13d1516h2_8daaf6152771_5b1b08503db9",
+            "timestamp": now + timedelta(seconds=i),
+        }
+        alerts = behaviour.evaluate_tls_event(ev)
+        assert not any(a["alert_type"] == "NETWORK_SERVICE_DISCOVERY" for a in alerts)
+
+    # Raw public IP probes without SNI should still trigger T1046 at sweep scale
+    triggered = False
+    for i in range(18):
+        ev = {
+            "event_id": f"evt-raw-{i}",
+            "event_type": "TLS_CLIENT_HELLO",
+            "source_ip": "192.168.1.77",
+            "dest_ip": f"198.51.100.{10 + i}",
+            "dest_port": 443,
+            "ja4": "t12i050000_27cd3472be9c_000000000000",
+            "timestamp": now + timedelta(seconds=i),
+        }
+        alerts = behaviour.evaluate_tls_event(ev)
+        if any(a["alert_type"] == "NETWORK_SERVICE_DISCOVERY" for a in alerts):
+            triggered = True
+    assert triggered
+
+
+def test_doh_and_media_streaming_do_not_trigger_beaconing():
+    """Verify DoH resolvers and normal HTTPS/h2 media heartbeats do not trigger C2 beaconing."""
+    behaviour = BehaviouralEngine()
+    src = "192.168.1.44"
+    now = datetime.now(timezone.utc)
+
+    # 1. Chrome DoH periodic checks
+    for i in range(6):
+        ev = {
+            "event_id": f"evt-doh-{i}",
+            "event_type": "TLS_CLIENT_HELLO",
+            "source_ip": src,
+            "dest_ip": "2a06:98c1:52::3",
+            "dest_port": 443,
+            "sni": "chrome.cloudflare-dns.com",
+            "alpn": "h2",
+            "ja4": "t13d1516h2_8daaf6152771_5b1b08503db9",
+            "timestamp": now + timedelta(seconds=62 * i),
+        }
+        alerts = behaviour.evaluate_tls_event(ev)
+        assert not any(a["alert_type"] == "C2_BEACONING_PATTERN" for a in alerts)
+
+    # 2. iTunes / Apple Music periodic TLS 1.3 h2 playback checks (8 connections)
+    for i in range(8):
+        ev = {
+            "event_id": f"evt-itunes-{i}",
+            "event_type": "TLS_CLIENT_HELLO",
+            "source_ip": src,
+            "dest_ip": "17.253.144.10",
+            "dest_port": 443,
+            "sni": "aod.itunes.apple.com",
+            "alpn": "h2",
+            "ja4": "t13d1516h2_8daaf6152771_5b1b08503db9",
+            "timestamp": now + timedelta(seconds=30 * i),
+        }
+        alerts = behaviour.evaluate_tls_event(ev)
+        assert not any(a["alert_type"] == "C2_BEACONING_PATTERN" for a in alerts)
+
+    # 3. Genuine non-browser raw-IP periodic C2 beacon (8 connections every 10s)
+    beacon_alerts = []
+    for i in range(8):
+        ev = {
+            "event_id": f"evt-c2-{i}",
+            "event_type": "TLS_CLIENT_HELLO",
+            "source_ip": "192.168.1.88",
+            "dest_ip": "203.0.113.50",
+            "dest_port": 8443,
+            "ja4": "t12i050000_deadbeef1234_000000000000",
+            "timestamp": now + timedelta(seconds=10 * i),
+        }
+        beacon_alerts.extend(behaviour.evaluate_tls_event(ev))
+    assert any(a["alert_type"] == "C2_BEACONING_PATTERN" and a["severity"] == "high" for a in beacon_alerts)
+
+
+def test_long_lived_and_whitelisted_flows_do_not_trigger_exfil():
+    """Verify slow long-lived flows, download-heavy streams, and whitelisted subdomains are suppressed."""
+    behaviour = BehaviouralEngine()
+
+    # Slow long-lived Google API session (~45 KB/s over 732s)
+    slow_flow = {
+        "connection_id": "conn-slow-google",
+        "source_ip": "2409:40d5:421:c4d4:a042:f896:2ea6:3ea3",
+        "destination_ip": "2001:4860:4843:400::",
+        "destination_port": 443,
+        "bytes_sent": 33833614,
+        "bytes_received": 1523417,
+        "duration_seconds": 731.982,
+    }
+    assert behaviour.evaluate_network_flow(slow_flow) == []
+
+    # Download-dominant media stream
+    stream_flow = {
+        "connection_id": "conn-itunes-stream",
+        "source_ip": "192.168.1.44",
+        "destination_ip": "17.253.144.10",
+        "destination_port": 443,
+        "bytes_sent": 10 * 1024 * 1024,
+        "bytes_received": 45 * 1024 * 1024,
+        "duration_seconds": 20,
+    }
+    assert behaviour.evaluate_network_flow(stream_flow) == []
+
+    # Parent domain whitelist applies to subdomains in flows too
+    database.store_whitelist_entry({"indicator_type": "domain", "indicator_value": "apple.com"})
+    whitelisted_flow = {
+        "connection_id": "conn-apple-wl",
+        "source_ip": "192.168.1.44",
+        "destination_ip": "17.253.144.11",
+        "destination_port": 443,
+        "sni": "music.apple.com",
+        "bytes_sent": 20 * 1024 * 1024,
+        "bytes_received": 1024,
+        "duration_seconds": 15,
+    }
+    assert behaviour.evaluate_network_flow(whitelisted_flow) == []
+
+
+def test_standard_port_8443_and_ocsp_ignored():
+    """Verify IANA https-alt 8443 and OCSP HTTP requests do not raise false alerts."""
+    behaviour = BehaviouralEngine()
+    tls_8443 = {
+        "event_id": "evt-8443",
+        "event_type": "TLS_CLIENT_HELLO",
+        "source_ip": "192.168.1.44",
+        "dest_ip": "93.184.216.34",
+        "dest_port": 8443,
+        "ja4": "t13d1516h2_8daaf6152771_5b1b08503db9",
+        "sni": "example.com",
+        "timestamp": datetime.now(timezone.utc),
+    }
+    assert behaviour.evaluate_tls_event(tls_8443) == []
+
+    ocsp_http = {
+        "event_id": "evt-ocsp",
+        "event_type": "HTTP_REQUEST",
+        "source_ip": "192.168.1.44",
+        "dest_ip": "17.253.144.10",
+        "dest_port": 80,
+        "http_method": "POST",
+        "http_host": "ocsp.apple.com",
+        "http_path": "/ocsp04-wwdr01",
+        "content_type": "application/ocsp-request",
+        "timestamp": datetime.now(timezone.utc),
+    }
+    assert behaviour.evaluate_tls_event(ocsp_http) == []

@@ -92,17 +92,21 @@ def ja4(packet):
     sni_hostname = None
     versions = "00"
     alpn = "00"
+    sig_algs = []
     for e in extensions:
         if e.type == 0:
             sni = "d" # Indicates destination domain was supplied in extension
             if hasattr(e, "servernames") and len(e.servernames) > 0:
                 sni_hostname = e.servernames[0].servername.decode("utf-8", errors="ignore")
-        if e.type == 16:
+        elif e.type == 16:
             # ALPN: extract first and last character of negotiated application protocol
             if hasattr(e, "protocols") and len(e.protocols) > 0:
                 raw_protocol = e.protocols[0].protocol.decode("utf-8", errors="ignore")
-                alpn = raw_protocol[0] + raw_protocol[-1]
-        if e.type == 43 and hasattr(e, "versions"):
+                if raw_protocol:
+                    alpn = raw_protocol[0] + raw_protocol[-1]
+        elif e.type == 13 and hasattr(e, "sig_algs") and e.sig_algs:
+            sig_algs = [int(a) for a in e.sig_algs if int(a) not in GREASE_TABLE]
+        elif e.type == 43 and hasattr(e, "versions"):
             # Supported versions extension overrides outer header version
             if 0x0304 in e.versions:
                 versions = "13"
@@ -111,7 +115,7 @@ def ja4(packet):
     if versions == "00":
         if hello.version == 0x0303:
             versions = "12"
-    return compute_ja4(clean_ciphers, clean_extensions, versions, sni, alpn, sni_hostname)
+    return compute_ja4(clean_ciphers, clean_extensions, versions, sni, alpn, sni_hostname, sig_algs)
 
 def try_get_hello_bytes(packet, session_key):
     # Checks raw TCP payload for a ClientHello start byte sequence
@@ -259,10 +263,10 @@ def compute_ja4(clean_ciphers, clean_extensions, versions, sni, alpn, sni_hostna
     ext_for_hash = [e for e in clean_extensions if e not in (0, 16)]
     hex_ext = sorted([f"{e:04x}" for e in ext_for_hash])
     hex_string = ",".join(hex_ext)
-    # Extract signature algorithms if not already provided
+    # Extract signature algorithms if not already provided (comma-separated per FoxIO JA4 spec)
     if sig_algs is None:
         sig_algs = []
-    hex_algorithms = "_".join([f"{a:04x}" for a in sig_algs])
+    hex_algorithms = ",".join([f"{a:04x}" for a in sig_algs])
     if sig_algs:
         raw = hex_string + "_" + hex_algorithms
     else:

@@ -313,10 +313,10 @@ DEFAULT_THREAT_INTEL = [
     },
     {
         "indicator_type": "ja4",
-        "indicator_value": "t13d1516h2_8daaf6152771_000000000000",
+        "indicator_value": "t11i030200_a1b2c3d4e5f6_000000000000",
         "threat_type": "Malicious Client Fingerprint",
         "severity": "high",
-        "description": "JA4 fingerprint associated with custom malware agent / Metasploit payload",
+        "description": "JA4 fingerprint associated with legacy custom malware agent / Metasploit payload",
         "mitre_technique_id": "T1573.002"
     },
     {
