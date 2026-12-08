@@ -1,20 +1,20 @@
-from scapy.all import sniff, IP, TCP, IPv6
+from scapy.all import sniff, IP, TCP, UDP, IPv6
 
-def capture(packet):#Packet capture function
-    if not ((packet.haslayer(IP) or packet.haslayer(IPv6)) and packet.haslayer(TCP)):#Check for IP and TCP
-        return None#If absent abort program.
-    return packet#If present return the packet to RAM. 
+_LOOPBACK_IPS = {"127.0.0.1", "::1"}
+
+
+def capture(packet):
+    """Gatekeeper filter allowing dual-stack IPv4/IPv6 TCP and UDP packets while skipping loopback noise."""
+    has_ip = packet.haslayer(IP) or packet.haslayer(IPv6)
+    has_transport = packet.haslayer(TCP) or packet.haslayer(UDP)
+    if not (has_ip and has_transport):
+        return None
+
+    ip_layer = packet[IP] if packet.haslayer(IP) else packet[IPv6]
+    if ip_layer.src in _LOOPBACK_IPS and ip_layer.dst in _LOOPBACK_IPS:
+        return None
+    return packet
+
+
 if __name__ == "__main__":
-    sniff(iface="any", filter="tcp port 443 or tcp port 80", prn=capture, store=0)
-# Sniff is an inbuilt function that works with NIC to capture packets, 
-# iface the interface we are using
-# filter is we are capturing trffic on tcp port 443 and 80 only i.e HTTP & HTTPS No UDP 
-# prn is an inbuilt module that repeatedly calls our function that is capture
-# store is a function if we want to store the captured packets in a file 0 means FALSE
-
-#Variables Used: packet to store incoming packet and return filtered packet.
-#If you want to interact with this packet data you have to use variable name "packet" 
-#Working prn inside calls the capture, sniff gets packet from NIC
-#Supplies to capture where it is examined by hasLayer for IP and TCP
-#If both IP and TCP exist Packet is passed to next file for JA4 fingerinting 
-#OR if either IP or TCP or both are missing packet is dropped
+    sniff(iface="any", filter="tcp port 443 or udp port 443 or tcp port 80", prn=capture, store=0)
